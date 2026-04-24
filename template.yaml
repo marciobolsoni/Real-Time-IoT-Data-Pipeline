@@ -1,0 +1,467 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Real-Time IoT Data Pipeline
+  DVA-C02 Portfolio Project 03 — Kinesis, Lambda, DynamoDB, Firehose, S3
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  KinesisShardCount:
+    Type: Number
+    Default: 2
+    Description: Number of Kinesis shards (1 shard = 1MB/s ingest, 2MB/s read)
+
+  AlertEmail:
+    Type: String
+    Description: Email address for anomaly alerts
+
+  DataRetentionDays:
+    Type: Number
+    Default: 7
+    Description: DynamoDB TTL in days for hot data
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Tracing: Active
+    Timeout: 60
+    MemorySize: 256
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        TABLE_NAME: !Ref SensorDataTable
+        TOPIC_ARN: !Ref AlertsTopic
+        STREAM_NAME: !Sub iot-sensor-stream-${Environment}
+        DATA_RETENTION_DAYS: !Ref DataRetentionDays
+        TEMPERATURE_ALERT_THRESHOLD: '80'
+        HUMIDITY_ALERT_THRESHOLD: '85'
+        PRESSURE_ALERT_THRESHOLD: '1080'
+
+Resources:
+
+  # ──────────────────────────────────────────────
+  # Kinesis Data Stream
+  # ──────────────────────────────────────────────
+  SensorDataStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub iot-sensor-stream-${Environment}
+      ShardCount: !Ref KinesisShardCount
+      RetentionPeriodHours: 24
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: alias/aws/kinesis
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: dva-iot-pipeline
+
+  # ──────────────────────────────────────────────
+  # Lambda — Kinesis Consumer (real-time processing)
+  # ──────────────────────────────────────────────
+  StreamConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub iot-stream-consumer-${Environment}
+      CodeUri: src/consumer/
+      Handler: handler.lambda_handler
+      Description: Processes Kinesis sensor records, stores to DynamoDB, alerts on anomalies
+      MemorySize: 512
+      ReservedConcurrentExecutions: 10
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SensorDataTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - CloudWatchPutMetricPolicy: {}
+      Events:
+        KinesisStream:
+          Type: Kinesis
+          Properties:
+            Stream: !GetAtt SensorDataStream.Arn
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 5
+            ParallelizationFactor: 2
+            BisectBatchOnFunctionError: true
+            MaximumRetryAttempts: 3
+            DestinationConfig:
+              OnFailure:
+                Destination: !GetAtt FailedRecordsSQS.Arn
+
+  StreamConsumerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/iot-stream-consumer-${Environment}
+      RetentionInDays: 14
+
+  # ──────────────────────────────────────────────
+  # Lambda — Firehose Transformation
+  # ──────────────────────────────────────────────
+  FirehoseTransformFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub iot-firehose-transform-${Environment}
+      CodeUri: src/transform/
+      Handler: handler.lambda_handler
+      Description: Transforms Kinesis records for Firehose (adds partition keys, converts to JSON lines)
+      Timeout: 60
+      MemorySize: 128
+
+  FirehoseTransformLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/iot-firehose-transform-${Environment}
+      RetentionInDays: 7
+
+  # ──────────────────────────────────────────────
+  # DynamoDB — Hot Data (7-day TTL)
+  # ──────────────────────────────────────────────
+  SensorDataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub iot-sensor-data-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      TableClass: STANDARD_INFREQUENT_ACCESS
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: deviceId
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+      KeySchema:
+        - AttributeName: deviceId
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: status-timestamp-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ──────────────────────────────────────────────
+  # S3 — Historical Data (Firehose destination)
+  # ──────────────────────────────────────────────
+  HistoricalDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub iot-historical-data-${AWS::AccountId}-${Environment}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 30
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ──────────────────────────────────────────────
+  # IAM Role for Firehose
+  # ──────────────────────────────────────────────
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FirehosePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !GetAtt HistoricalDataBucket.Arn
+                  - !Sub ${HistoricalDataBucket.Arn}/*
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:GetShardIterator
+                  - kinesis:GetRecords
+                  - kinesis:ListShards
+                Resource: !GetAtt SensorDataStream.Arn
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                  - lambda:GetFunctionConfiguration
+                Resource: !GetAtt FirehoseTransformFunction.Arn
+              - Effect: Allow
+                Action:
+                  - logs:PutLogEvents
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/kinesisfirehose/*
+
+  # ──────────────────────────────────────────────
+  # Kinesis Data Firehose → S3 with Lambda transform
+  # ──────────────────────────────────────────────
+  SensorDataFirehose:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub iot-sensor-firehose-${Environment}
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt SensorDataStream.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt HistoricalDataBucket.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        Prefix: sensor-data/dt=!{timestamp:yyyy-MM-dd}/hour=!{timestamp:HH}/
+        ErrorOutputPrefix: errors/!{firehose:error-output-type}/dt=!{timestamp:yyyy-MM-dd}/
+        BufferingHints:
+          IntervalInSeconds: 300
+          SizeInMBs: 64
+        CompressionFormat: GZIP
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            - Type: Lambda
+              Parameters:
+                - ParameterName: LambdaArn
+                  ParameterValue: !GetAtt FirehoseTransformFunction.Arn
+                - ParameterName: BufferSizeInMBs
+                  ParameterValue: '1'
+                - ParameterName: BufferIntervalInSeconds
+                  ParameterValue: '60'
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: /aws/kinesisfirehose/iot-sensor-firehose
+          LogStreamName: S3Delivery
+
+  # ──────────────────────────────────────────────
+  # SQS — Failed Records DLQ
+  # ──────────────────────────────────────────────
+  FailedRecordsSQS:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub iot-failed-records-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  # ──────────────────────────────────────────────
+  # SNS — Alerts Topic
+  # ──────────────────────────────────────────────
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub iot-alerts-${Environment}
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # ──────────────────────────────────────────────
+  # CloudWatch Alarms
+  # ──────────────────────────────────────────────
+  LambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub iot-consumer-errors-${Environment}
+      AlarmDescription: Lambda consumer error count
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StreamConsumerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref AlertsTopic
+      TreatMissingData: notBreaching
+
+  KinesisIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub iot-kinesis-iterator-age-${Environment}
+      AlarmDescription: Consumer is falling behind — iterator age > 60s
+      MetricName: GetRecords.IteratorAgeMilliseconds
+      Namespace: AWS/Kinesis
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref SensorDataStream
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 60000
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref AlertsTopic
+      TreatMissingData: notBreaching
+
+  FailedRecordsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub iot-failed-records-${Environment}
+      AlarmDescription: Failed Kinesis records landed in DLQ SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt FailedRecordsSQS.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref AlertsTopic
+      TreatMissingData: notBreaching
+
+  # ──────────────────────────────────────────────
+  # CloudWatch Dashboard
+  # ──────────────────────────────────────────────
+  IoTDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub IoT-Pipeline-${Environment}
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Kinesis Ingestão (Records/s e MB/s)",
+                "metrics": [
+                  ["AWS/Kinesis", "IncomingRecords", "StreamName", "iot-sensor-stream-${Environment}", {"stat": "Sum", "period": 60, "label": "Records/min"}],
+                  ["AWS/Kinesis", "IncomingBytes", "StreamName", "iot-sensor-stream-${Environment}", {"stat": "Sum", "period": 60, "yAxis": "right", "label": "Bytes/min"}]
+                ],
+                "view": "timeSeries",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda Consumer — Invocações e Erros",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "iot-stream-consumer-${Environment}", {"stat": "Sum", "period": 60}],
+                  ["AWS/Lambda", "Errors", "FunctionName", "iot-stream-consumer-${Environment}", {"stat": "Sum", "period": 60, "color": "#d62728"}],
+                  ["AWS/Lambda", "Duration", "FunctionName", "iot-stream-consumer-${Environment}", {"stat": "p99", "period": 60, "yAxis": "right"}]
+                ],
+                "view": "timeSeries",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Anomalias Detectadas",
+                "metrics": [
+                  ["IoT/Sensors", "AnomalyCount", {"stat": "Sum", "period": 300, "color": "#ff7f0e"}]
+                ],
+                "view": "timeSeries",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Kinesis Iterator Age (Consumer Lag)",
+                "metrics": [
+                  ["AWS/Kinesis", "GetRecords.IteratorAgeMilliseconds", "StreamName", "iot-sensor-stream-${Environment}", {"stat": "Maximum", "period": 60}]
+                ],
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "annotations": {
+                  "horizontal": [{"label": "Alert threshold 60s", "value": 60000, "color": "#d62728"}]
+                }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB — Write Capacity",
+                "metrics": [
+                  ["AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "iot-sensor-data-${Environment}", {"stat": "Sum", "period": 60}]
+                ],
+                "view": "timeSeries",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "alarm",
+              "x": 12, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "Status dos Alarmes",
+                "alarms": [
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:iot-consumer-errors-${Environment}",
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:iot-kinesis-iterator-age-${Environment}",
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:iot-failed-records-${Environment}"
+                ]
+              }
+            }
+          ]
+        }
+
+Outputs:
+  StreamName:
+    Value: !Ref SensorDataStream
+    Description: Kinesis Stream name for producers
+
+  StreamArn:
+    Value: !GetAtt SensorDataStream.Arn
+    Description: Kinesis Stream ARN
+
+  TableName:
+    Value: !Ref SensorDataTable
+    Description: DynamoDB table for hot sensor data
+
+  HistoricalBucketName:
+    Value: !Ref HistoricalDataBucket
+    Description: S3 bucket for historical Parquet data
+
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+    Description: SNS topic for anomaly alerts
+
+  DashboardUrl:
+    Value: !Sub https://console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=IoT-Pipeline-${Environment}
+    Description: CloudWatch Dashboard URL
